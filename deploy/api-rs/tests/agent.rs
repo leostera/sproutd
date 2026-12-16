@@ -299,6 +299,68 @@ async fn services_are_sent_when_they_change_and_cleared_when_dropped() {
 }
 
 #[tokio::test]
+async fn services_converge_after_partial_apply_failure_on_existing_and_new_app() {
+    let (h, _) = start_agent(0).await;
+    let module = elf("svc-partial");
+    h.put_module(&module).await;
+
+    // 1. Existing app: gen 1 applies PEER=svc_a; gen 2 sends PEER=svc_b then fails at host;
+    //    gen 3 reverts to PEER=svc_a and succeeds -> live sproutd must NOT stay stuck on svc_b.
+    let id = app_id(OWNER, "svc-drift");
+    let svc_a = app_id(OWNER, "svc-a");
+    let svc_b = app_id(OWNER, "svc-b");
+    let rec = |generation: u64, host: &str, peer: Option<&str>| {
+        let mut r = record(OWNER, "svc-drift", generation, &module);
+        r["hosts"] = json!([host]);
+        if let Some(target) = peer {
+            r["bindings"] = json!([{"name": "PEER", "kind": "service", "resource_id": null, "config": {}}]);
+            r["services"] = json!({"PEER": target});
+        } else {
+            r["bindings"] = json!([]);
+            r["services"] = json!({});
+        }
+        r
+    };
+    assert_eq!(h.put_record(&rec(1, "a.example.test", Some(&svc_a))).await.status, 200);
+    assert_eq!(h.app(&id, |a| a.services.clone()), format!("PEER={svc_a}"));
+
+    h.fake.lock().unwrap().failures.insert("host".into(), "error host taken".into());
+    assert_eq!(h.put_record(&rec(2, "b.example.test", Some(&svc_b))).await.status, 409);
+    assert_eq!(h.app(&id, |a| a.services.clone()), format!("PEER={svc_b}"));
+
+    h.fake.lock().unwrap().failures.remove("host");
+    let ok = h.put_record(&rec(3, "a.example.test", Some(&svc_a))).await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.json()["state"], "applied");
+    assert_eq!(h.app(&id, |a| a.services.clone()), format!("PEER={svc_a}"));
+
+    // 2. New app: gen 1 sends PEER=svc_a then fails at host; gen 2 drops services to {} ->
+    //    live sproutd must clear services to "-", not stay stuck on PEER=svc_a.
+    let id2 = app_id(OWNER, "svc-new-drift");
+    let rec2 = |generation: u64, host: &str, peer: Option<&str>| {
+        let mut r = record(OWNER, "svc-new-drift", generation, &module);
+        r["hosts"] = json!([host]);
+        if let Some(target) = peer {
+            r["bindings"] = json!([{"name": "PEER", "kind": "service", "resource_id": null, "config": {}}]);
+            r["services"] = json!({"PEER": target});
+        } else {
+            r["bindings"] = json!([]);
+            r["services"] = json!({});
+        }
+        r
+    };
+    h.fake.lock().unwrap().failures.insert("host".into(), "error host taken".into());
+    assert_eq!(h.put_record(&rec2(1, "c.example.test", Some(&svc_a))).await.status, 409);
+    assert_eq!(h.app(&id2, |a| a.services.clone()), format!("PEER={svc_a}"));
+
+    h.fake.lock().unwrap().failures.remove("host");
+    let ok2 = h.put_record(&rec2(2, "c.example.test", None)).await;
+    assert_eq!(ok2.status, 200);
+    assert_eq!(ok2.json()["state"], "applied");
+    assert_eq!(h.app(&id2, |a| a.services.clone()), "-");
+}
+
+#[tokio::test]
 async fn a_hosts_failure_after_a_new_deploy_rolls_back_and_stores_the_failure() {
     let (h, _) = start_agent(0).await;
     let (a, b) = (elf("a"), elf("b"));
