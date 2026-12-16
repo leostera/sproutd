@@ -271,14 +271,22 @@ impl Adapter {
         // sent, so only a change is sent.
         *step = "services";
         let want = wanted_services(&record.services);
+        let row = store.get(id)?;
+        let sent_services = row.as_ref().and_then(|r| r.applied_services.clone());
         let have = if before.created {
             "-".to_string()
         } else {
-            applied_services(store.get(id)?.and_then(|r| r.applied_record).as_deref()).unwrap_or_else(|| "-".to_string())
+            sent_services
+                .clone()
+                .or_else(|| applied_services(row.as_ref().and_then(|r| r.applied_record.as_deref())))
+                .unwrap_or_else(|| "-".to_string())
         };
         if want != have {
             self.admin.ok(&["services", id, &want]).await?;
             actions.push("services");
+        }
+        if sent_services.as_deref() != Some(want.as_str()) {
+            store.set_applied_services(id, Some(&want))?;
         }
 
         // 5. Hosts. A key this app adds is refused when another owner's app already routes the bare host or a prefix of it

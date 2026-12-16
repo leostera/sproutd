@@ -24,13 +24,14 @@ CREATE TABLE IF NOT EXISTS records (
   error TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at TEXT,
   deleted INTEGER NOT NULL DEFAULT 0,
   applied_rate TEXT,
+  applied_services TEXT,
   applied_record TEXT );
 CREATE TABLE IF NOT EXISTS owners (owner TEXT PRIMARY KEY, placement_generation INTEGER NOT NULL);
 INSERT OR IGNORE INTO meta (key, value) VALUES ('schema', '1');
 ";
 
 const COLUMNS: &str = "app_id, owner, project, record_generation, placement_generation, record, record_sha256, received_at, \
-                       applied_generation, applied_at, state, error, attempts, next_attempt_at, deleted, applied_rate, applied_record";
+                       applied_generation, applied_at, state, error, attempts, next_attempt_at, deleted, applied_rate, applied_services, applied_record";
 
 /// Retries back off from 30 s, doubling, to at most 10 minutes.
 const BACKOFF_FIRST: Duration = Duration::from_secs(30);
@@ -58,6 +59,8 @@ pub struct Row {
     /// The `rate` arguments last sent to sproutd (`"50 100"`, `"0"`), None when the rate is not managed: sproutd has no
     /// verb that reports a rate back, so this is how the next apply knows whether to send one.
     pub applied_rate: Option<String>,
+    /// The `services` argument last sent to sproutd (`BINDING=APP,...` or `-`), persisted as soon as sent so a later step failure cannot leave sproutd diverged.
+    pub applied_services: Option<String>,
     /// The record text as of the last successful apply: what sproutd runs, whatever newer generation is pending or
     /// failed. None before the first apply (and for rows applied before this column existed).
     pub applied_record: Option<String>,
@@ -111,7 +114,8 @@ fn row_of(r: &rusqlite::Row) -> rusqlite::Result<Row> {
         next_attempt_at: r.get(13)?,
         deleted: r.get::<_, i64>(14)? != 0,
         applied_rate: r.get(15)?,
-        applied_record: r.get(16)?,
+        applied_services: r.get(16)?,
+        applied_record: r.get(17)?,
     })
 }
 
@@ -185,11 +189,13 @@ impl Store {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
         // A database made before `applied_record` existed: CREATE IF NOT EXISTS left its table alone.
-        let has: bool = conn
-            .query_row("SELECT COUNT(*) FROM pragma_table_info('records') WHERE name = 'applied_record'", [], |r| r.get::<_, i64>(0))?
-            > 0;
-        if !has {
-            conn.execute_batch("ALTER TABLE records ADD COLUMN applied_record TEXT")?;
+        for col in ["applied_record", "applied_services"] {
+            let has: bool = conn
+                .query_row("SELECT COUNT(*) FROM pragma_table_info('records') WHERE name = ?1", [col], |r| r.get::<_, i64>(0))?
+                > 0;
+            if !has {
+                conn.execute_batch(&format!("ALTER TABLE records ADD COLUMN {col} TEXT"))?;
+            }
         }
         Ok(Self { conn: Mutex::new(conn) })
     }
@@ -311,6 +317,12 @@ impl Store {
         Ok(())
     }
 
+    /// What sproutd's service bindings now are, as far as this agent set them.
+    pub fn set_applied_services(&self, app_id: &str, services: Option<&str>) -> Result<()> {
+        self.conn().execute("UPDATE records SET applied_services = ?2 WHERE app_id = ?1", params![app_id, services])?;
+        Ok(())
+    }
+
     /// Turn the row into a tombstone at `generation` (or write one for an app never recorded). The record is kept for
     /// `GET`; the tombstone holds no module.
     pub fn tombstone(&self, app_id: &str, generation: u64) -> Result<()> {
@@ -319,6 +331,7 @@ impl Store {
              VALUES (?1, ?2, 0, ?3, 'removed', 1)
              ON CONFLICT (app_id) DO UPDATE SET record_generation = excluded.record_generation, received_at = excluded.received_at,
                state = 'removed', error = NULL, attempts = 0, next_attempt_at = NULL, deleted = 1, applied_rate = NULL,
+               applied_services = NULL,
                applied_record = NULL",
             params![app_id, generation as i64, now()],
         )?;
