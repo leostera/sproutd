@@ -96,6 +96,12 @@ int main(){
     check(parse_nets("",nets,bad) && nets.empty(),"an empty list is no entries");
     for(const char* b:{"nonsense","10.0.0.0/33","10.0.0.0/","2001:db8::/129","10.0.0.0/x","::ffff:10.0.0.0/64","1.2.3"})check(!parse_nets(b,nets,bad) && !bad.empty(),"a bad entry is refused",b);
     check(parse_nets("10.0.0.0/0",nets,bad) && in("8.8.8.8"),"/0 is everything (the operator's call)");
+    check(parse_nets("64:ff9b::198.51.100.9,64:ff9b::203.0.113.0/120,2002:c000:0205::,2002:cb00:7100::/40",nets,bad) && nets.size()==4,"NAT64 and 6to4 deny entries parse",bad);
+    check(in("198.51.100.9") && in("64:ff9b::198.51.100.9") && !in("198.51.100.10"),"a NAT64 entry is its v4 address, matched either way");
+    check(in("203.0.113.42") && in("64:ff9b::203.0.113.42") && !in("203.0.114.1"),"a NAT64 CIDR entry matches the v4 range");
+    check(in("192.0.2.5") && in("2002:c000:0205::1") && !in("192.0.2.6"),"a 6to4 entry is its v4 address, matched either way");
+    check(in("203.0.113.9") && in("2002:cb00:7109::1") && !in("203.0.114.9"),"a 6to4 CIDR entry matches the v4 range");
+    for(const char* b:{"64:ff9b::/64","2002::/8"})check(!parse_nets(b,nets,bad) && !bad.empty(),"a prefix shorter than the embedded v4 prefix is refused",b);
   }
   if(failures){printf("%d failed\n",failures);return 1;}
   printf("ok\n");return 0;
