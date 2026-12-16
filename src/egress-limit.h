@@ -118,9 +118,13 @@ inline bool parse_nets(const std::string& list,std::vector<Net>& out,std::string
     if(!length || bits>length*8){bad=item;return false;}
     Net n;
     static const unsigned char mapped[12]={0,0,0,0,0,0,0,0,0,0,0xff,0xff};
-    if(length==16 && !memcmp(raw,mapped,12)){  // ::ffff:a.b.c.d[/n]: the IPv4 range
-      memcpy(n.base.bytes,raw+12,4);n.base.length=4;n.bits=bits<0?32:bits>=96?bits-96:0;
+    static const unsigned char nat64[12]={0,0x64,0xff,0x9b,0,0,0,0,0,0,0,0};
+    if(length==16 && (!memcmp(raw,mapped,12) || !memcmp(raw,nat64,12))){  // ::ffff:a.b.c.d[/n] or 64:ff9b::a.b.c.d[/n]: the IPv4 range
       if(bits>=0 && bits<96){bad=item;return false;}
+      memcpy(n.base.bytes,raw+12,4);n.base.length=4;n.bits=bits<0?32:bits-96;
+    }else if(length==16 && raw[0]==0x20 && raw[1]==0x02){  // 2002:AABB:CCDD::[/n]: 6to4 carries the IPv4 in bits 16..47
+      if(bits>=0 && bits<16){bad=item;return false;}
+      memcpy(n.base.bytes,raw+2,4);n.base.length=4;n.bits=bits<0?32:std::min(bits-16,32);
     }else{memcpy(n.base.bytes,raw,(size_t)length);n.base.length=length;n.bits=bits<0?length*8:bits;}
     out.push_back(n);
   }
