@@ -2542,7 +2542,7 @@ struct App:Peer {
   // A loaded replacement waiting for the old worker's in-flight requests to finish.
   struct Next {pid_t pid=-1;int socket=-1;AppSpec spec;std::function<void(const std::string&)> done;double since=now(CLOCK_MONOTONIC);uint32_t features=spawn_features;DeployKind kind=DEPLOY_PLAIN;} next;
   void drop_next(const char* why){if(next.pid<0)return;Next n=std::move(next);next=Next{};close(n.socket);retire_async(n.pid);if(n.done)n.done(why);}
-  void swap_to_next(){Next n=std::move(next);next=Next{};adopt(n.pid,n.socket,n.features);const AppSpec before=spec;spec=n.spec;state_dirty=true;if(n.kind==DEPLOY_WATCHED)watch_begin(before);else{watch=Watch{};if(n.kind!=DEPLOY_ROLLBACK)rolled=Rolled{};}if(n.done)n.done("ok replaced "+spec.id);}
+  void swap_to_next(){Next n=std::move(next);next=Next{};adopt(n.pid,n.socket,n.features);const AppSpec before=spec;spec=n.spec;state_dirty=true;if(n.kind==DEPLOY_WATCHED)watch_begin(before);else{watch=Watch{};rollback_due=false;rollback_tries=0;if(n.kind!=DEPLOY_ROLLBACK)rolled=Rolled{};}if(n.done)n.done("ok replaced "+spec.id);}
   // Design 023, probation and automatic rollback. For the first requests after a deploy the daemon counts the ones that failed: a worker
   // failure (crash, wall, CPU, memory, a failed start), a 5xx the app answered (an uncaught exception is one), and a refusal while the
   // worker restarts. It trips on 3 failures among the first 5 requests, or on more than half of the first 20, inside WATCH_SECONDS. A trip
@@ -3606,7 +3606,7 @@ void App::auto_rollback(){
   },DEPLOY_ROLLBACK);
   if(!refused.empty())app_log(spec.state,"deploy: rollback of version "+bad+": "+refused);
 }
-static void adopt_app(App* app,pid_t pid,int socket,const AppSpec& spec,DeployKind kind){app->adopt(pid,socket);const AppSpec before=app->spec;app->spec=spec;state_dirty=true;if(kind==DEPLOY_WATCHED)app->watch_begin(before);else{app->watch=App::Watch{};if(kind!=DEPLOY_ROLLBACK)app->rolled=App::Rolled{};}app->pump();}
+static void adopt_app(App* app,pid_t pid,int socket,const AppSpec& spec,DeployKind kind){app->adopt(pid,socket);const AppSpec before=app->spec;app->spec=spec;state_dirty=true;if(kind==DEPLOY_WATCHED)app->watch_begin(before);else{app->watch=App::Watch{};app->rollback_due=false;app->rollback_tries=0;if(kind!=DEPLOY_ROLLBACK)app->rolled=App::Rolled{};}app->pump();}
 // A new app's slot is reserved when its deploy starts, so its index (cgroup name, uid)
 // is fixed before its first worker exists; a failed deploy leaves the slot unused.
 static long reserve_app(){auto app=std::make_unique<App>();app->index=(long)apps.size();app->dead=app->removed=true;apps.push_back(std::move(app));return apps.back()->index;}
