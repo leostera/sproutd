@@ -3492,7 +3492,19 @@ void App::gate_fail(uint64_t pos,const char* why){
   try{
   for(auto& g:failed){
     Reader r{g.packet};uint32_t id=r.number();
-    if(id==STREAM_FRAME)continue;
+    if(id==STREAM_FRAME){
+      uint32_t stream=r.number();
+      auto it=streams.find(stream);
+      if(it!=streams.end()){
+        auto pending=it->second;
+        fail_body(pending);
+        pending->aborted=true;
+        release_body(*pending);
+        abort_stream(stream);
+        pending->response->close();
+      }
+      continue;
+    }
     if(id==WS_FRAME){uint32_t socket=r.number();auto it=sockets.find(socket);if(it!=sockets.end())it->second->end(1011,"write not confirmed");continue;}
     auto it=inflight.find(id);if(it==inflight.end())continue;
     r.number();const uint32_t count=r.number();
