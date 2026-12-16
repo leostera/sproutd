@@ -588,10 +588,68 @@ async function s12() {
   }
 }
 
+// S13. Manual rollback during probation failure:
+// Rolling back from a failing v3 to healthy v2 while v3's in-flight requests hit their wall-time
+// budget (setting rollback_due right before swap_to_next) must leave v2 active and unmarked,
+// never poisoning v2 with rolledBackAt or double-rolling back to stale v1.
+async function s13() {
+  const sub = join(scratch, "s13-rollback");
+  mkdirSync(sub, { recursive: true });
+  symlinkSync(fixture, join(sub, "module-a.so"));
+  const m1 = join(sub, "m1.so"), m2 = join(sub, "m2.so"), m3 = join(sub, "m3.so");
+  const sec1 = join(sub, "s1.env"), sec2 = join(sub, "s2.env"), sec3 = join(sub, "s3.env");
+  writeFileSync(m1, "v1-good"); writeFileSync(m2, "v2-good"); writeFileSync(m3, "v3-bad");
+  writeFileSync(sec1, "DRAIN_VERSION=v1\n");
+  writeFileSync(sec2, "DRAIN_VERSION=v2\n");
+  writeFileSync(sec3, "DRAIN_VERSION=v3\n");
+  writeFileSync(join(sub, "sproutd.conf"), ["runtime .", "state apps", "port 0", "path-routing on", "admin admin.sock", ""].join("\n"));
+  const proc = Bun.spawn([join(dir, "native-host"), "serve", join(sub, "sproutd.conf")], { cwd: sub, stdout: "pipe", stderr: "pipe" });
+  const subAdmin = (line: string) => new Promise<string>((res, rej) => {
+    const sock = net.connect(join(sub, "admin.sock"), () => sock.end(line + "\n"));
+    let out = "";
+    sock.on("data", (d) => (out += d.toString()));
+    sock.on("end", () => res(out.trim()));
+    sock.on("error", rej);
+  });
+  const subGet = (subPort: number, path: string) => new Promise<{ status: number; body: string }>((res) => {
+    const req = http.get({ host: "127.0.0.1", port: subPort, path, agent: false }, (m) => {
+      let body = "";
+      m.on("data", (d) => (body += d.toString()));
+      m.on("end", () => res({ status: m.statusCode ?? 0, body }));
+    });
+    req.on("error", () => res({ status: 0, body: "" }));
+  });
+  try {
+    const first = await proc.stdout.getReader().read();
+    const subPort = JSON.parse(new TextDecoder().decode(first.value).split("\n")[0]!).port as number;
+    await subAdmin(`deploy a ${m1} ${sec1}`);
+    await subAdmin("limits a wall-ms 300");
+    await subAdmin(`deploy a ${m2} ${sec2}`);
+    await subAdmin(`deploy a ${m3} ${sec3}`);
+    const before = JSON.parse((await subAdmin("versions a")).slice(3)) as { id: string; active: boolean }[];
+    const v2Id = before[1]!.id;
+    // 3 slow requests on v3 will exceed wall-ms while manual rollback to v2 is parked in `next`.
+    const slow3 = Promise.all([subGet(subPort, "/a/slow?ms=1500"), subGet(subPort, "/a/slow?ms=1500"), subGet(subPort, "/a/slow?ms=1500")]);
+    await sleep(50);
+    const rb = await subAdmin("rollback a");
+    await slow3;
+    await sleep(450);
+    const after = JSON.parse((await subAdmin("versions a")).slice(3)) as { id: string; active: boolean; rolledBackAt: number | null }[];
+    const v2 = after.find((v) => v.id === v2Id);
+    const ans = await subGet(subPort, "/a/fast");
+    check("S13 manual rollback replies ok to v2", rb === `ok rolled back a to ${v2Id}`, rb);
+    check("S13 healthy v2 stays active after manual rollback (no double-rollback to v1)", !!v2 && v2.active, JSON.stringify(after));
+    check("S13 healthy v2 is not poisoned as rolledBackAt", !!v2 && v2.rolledBackAt === null, JSON.stringify(after));
+    check("S13 requests serve v2 after manual rollback", ans.status === 200 && ans.body === "v2", JSON.stringify(ans));
+  } finally {
+    try { proc.kill("SIGKILL"); } catch {}
+  }
+}
+
 // ---------------------------------------------------------------- run
 const all: [string, () => Promise<void>][] = [
   ["s1", s1], ["s2a", s2a], ["s2b", s2b], ["s2c", s2c], ["s2d", s2d], ["s4", s4], ["s5", s5], ["s5o", s5o], ["s6", s6],
-  ["s8t", s8t], ["s8q", s8q], ["s8c", s8c], ["s8i", s8i], ["s8h", s8h], ["s9", s9], ["s10", s10], ["s10p", s10p], ["s11", s11], ["s12", s12],
+  ["s8t", s8t], ["s8q", s8q], ["s8c", s8c], ["s8i", s8i], ["s8h", s8h], ["s9", s9], ["s10", s10], ["s10p", s10p], ["s11", s11], ["s12", s12], ["s13", s13],
 ];
 try {
   const first = await Promise.race([
