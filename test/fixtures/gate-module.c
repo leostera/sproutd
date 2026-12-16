@@ -116,6 +116,26 @@ static int dispatch(const SproutRequest* request,SproutReply reply,void* context
   if(strstr(p,"/state")){snprintf(body,sizeof(body),"seq=%llu confirmed=%llu",(unsigned long long)sb_commit_seq,(unsigned long long)sb_commit_confirmed);say(reply,context,200,body);return 0;}
   if(strstr(p,"/commit-later")){host.timer_start(host.context,77,100,0);say(reply,context,200,"later");return 0;}
   if(strstr(p,"/ask")){snprintf(body,sizeof(body),"gate %llu",(unsigned long long)sb_commit_seq);host.note(host.context,(SproutBytes){body,strlen(body)});say(reply,context,200,"asked");return 0;}
+  if(strstr(p,"/stream-open")){
+    uint32_t sid=(uint32_t)arg(p,"id",1);
+    char id[16];snprintf(id,sizeof(id),"%u",sid);
+    SproutHeader h[1]={{{"x-sb-stream",11},{id,strlen(id)}}};
+    host.stream_write(host.context,sid,(SproutBytes){"open\n",5});
+    reply(context,200,h,1,(SproutBytes){NULL,0});return 0;
+  }
+  if(strstr(p,"/stream-chunk")){
+    uint32_t sid=(uint32_t)arg(p,"id",1);
+    sb_commit_seq++;
+    char chunk[64];snprintf(chunk,sizeof(chunk),"c%llu;",(unsigned long long)sb_commit_seq);
+    host.stream_write(host.context,sid,(SproutBytes){chunk,strlen(chunk)});
+    say(reply,context,200,"chunked");return 0;
+  }
+  if(strstr(p,"/stream-end")){
+    uint32_t sid=(uint32_t)arg(p,"id",1);
+    sb_commit_seq++;
+    host.stream_end(host.context,sid);
+    say(reply,context,200,"ended");return 0;
+  }
   if(strstr(p,"/ws")){
     char id[16];snprintf(id,sizeof(id),"%u",next_socket++);
     SproutHeader h[1]={{{"x-sb-websocket",14},{id,strlen(id)}}};

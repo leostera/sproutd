@@ -8,6 +8,7 @@
 //   bun test/storage-s3-smoke.ts NATIVE_HOST_DIR       (Linux; native-host and proof/gate-module.so, from
 //                                                       bun build/host-smoke-build.ts DIR storage-module gate-module gate-module-nobase)
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import http from "node:http";
 import net from "node:net";
 import { join, resolve } from "node:path";
 
@@ -73,6 +74,10 @@ class FakeStore {
   release(app: string) {
     const pos = Math.max(0, ...this.asks.filter((a) => a[0] === app).map((a) => a[1]));
     for (const s of this.socks) s.write(`D ${app} ${pos}\n`);
+  }
+  fail(app: string, why = "failed") {
+    const pos = Math.max(0, ...this.asks.filter((a) => a[0] === app).map((a) => a[1]));
+    for (const s of this.socks) s.write(`F ${app} ${pos} ${why}\n`);
   }
   stop() {
     for (const s of this.socks) s.destroy();
@@ -490,6 +495,46 @@ const heldStore = (name: string) => {
   store.release("t2");
   const released = await Promise.race([other, sleep(3000).then(() => null)]);
   check("G3b: the other app's held reply is released when the store answers", released !== null && released.status === 200 && released.text === "w 1", JSON.stringify(released));
+  await d.stop();
+  store.stop();
+}
+
+{
+  // G4. A gated stream frame (chunk or end) whose commit the store fails must close its HTTP stream
+  // instead of silently dropping the chunk or leaving the stream hanging open forever.
+  const store = heldStore("g4");
+  const d = await start("g4", gateConf(store));
+  await sleep(700);
+  const openStream = (app: string, id: number) =>
+    new Promise<{ chunks: string; closed: Promise<{ complete: boolean; body: string }> }>((resolve, reject) => {
+      const req = http.get({ host: "127.0.0.1", port: d.port, path: `/${app}/stream-open?id=${id}` }, (res) => {
+        let body = "";
+        const closed = new Promise<{ complete: boolean; body: string }>((resClose) => {
+          res.on("data", (c) => (body += c.toString()));
+          res.on("end", () => resClose({ complete: res.complete, body }));
+          res.on("close", () => resClose({ complete: res.complete, body }));
+          res.on("error", () => resClose({ complete: false, body }));
+        });
+        res.once("data", () => resolve({ chunks: body, closed }));
+      });
+      req.on("error", reject);
+    });
+  // Case 1: failed gated chunk closes the stream.
+  const s1 = await openStream("t", 101);
+  const c1 = d.get("t", "/stream-chunk?id=101");
+  check("G4: gated stream chunk is held", await pending(c1));
+  store.fail("t");
+  const s1Closed = await Promise.race([s1.closed, sleep(1500).then(() => null)]);
+  check("G4: failing a gated stream chunk closes the client stream", s1Closed !== null && !s1Closed.complete, JSON.stringify(s1Closed));
+  await Promise.race([c1, sleep(1500)]);
+  // Case 2: failed gated end frame closes the stream rather than hanging.
+  const s2 = await openStream("t2", 102);
+  const e2 = d.get("t2", "/stream-end?id=102");
+  check("G4: gated stream end is held", await pending(e2));
+  store.fail("t2");
+  const s2Closed = await Promise.race([s2.closed, sleep(1500).then(() => null)]);
+  check("G4: failing a gated stream end closes the client stream", s2Closed !== null && !s2Closed.complete, JSON.stringify(s2Closed));
+  await Promise.race([e2, sleep(1500)]);
   await d.stop();
   store.stop();
 }
