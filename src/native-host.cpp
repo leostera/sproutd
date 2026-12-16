@@ -3207,9 +3207,14 @@ struct App:Peer {
         if(req->backlog>MAX_QUEUE){req->aborted=true;abort_stream(stream);res->close();}
         return;
       }
+      if(kind==1 && req->declared>0 && req->remaining==0){
+        // Everything promised was handed over; keep the stream registered until write_declared finishes
+        // draining req->unsent (or onAborted fires), so drain/reap/retire/swap do not tear it down mid-body.
+        if(req->finished){streams.erase(it);if(next.pid>0 && inflight.empty() && streams.empty()){swap_to_next();pump();}}
+        return;
+      }
       streams.erase(it);
       if(kind==1 && req->declared>0 && req->remaining>0){fail_body(req);req->aborted=true;res->close();}  // fewer bytes than the length it promised: the client must see the connection fail
-      else if(kind==1 && req->declared>0){}  // everything promised was handed over: the response completes as the connection takes the rest (write_declared)
       else if(kind==1){responded(req);res->cork([&](){res->end();});}else{fail_body(req);req->aborted=true;res->close();}
       if(next.pid>0 && inflight.empty() && streams.empty()){swap_to_next();pump();}
       return;
@@ -3314,10 +3319,17 @@ struct App:Peer {
     }
     else if(stream){
       // B19: status and headers now; the body follows in stream frames.
-      auto* res=pending->response;pending->stream=stream;streams.emplace(stream,pending);
+      auto* res=pending->response;
       // A length the app declared is sent as Content-Length (uWS then writes the body as it is, not chunked).
       for(auto h:headers)if(view_is_nocase(h.name,"content-length")){pending->declared=reply_rules::declared_length(std::string_view(h.value.data,h.value.length));pending->remaining=pending->declared;}
-      res->cork([&](){res->writeStatus(std::to_string(status));for(auto h:headers)if(!view_is_nocase(h.name,"content-length"))res->writeHeader(std::string_view(h.name.data,h.name.length),std::string_view(h.value.data,h.value.length));});
+      if(pending->declared==0){
+        responded(pending);
+        res->cork([&](){res->writeStatus(std::to_string(status));for(auto h:headers)if(!view_is_nocase(h.name,"content-length"))res->writeHeader(std::string_view(h.name.data,h.name.length),std::string_view(h.value.data,h.value.length));res->end("",draining);});
+        streams.emplace(stream,pending);abort_stream(stream);
+      }else{
+        pending->stream=stream;streams.emplace(stream,pending);
+        res->cork([&](){res->writeStatus(std::to_string(status));for(auto h:headers)if(!view_is_nocase(h.name,"content-length"))res->writeHeader(std::string_view(h.name.data,h.name.length),std::string_view(h.value.data,h.value.length));});
+      }
     }
     else if(!pending->aborted){
       auto* res=pending->response;responded(pending);
