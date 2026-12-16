@@ -99,6 +99,27 @@ static int dispatch(const SproutRequest* request,SproutReply reply,void* context
     SproutHeader h[2]={{{"x-sb-websocket",14},{id,strlen(id)}},{{"x-version",9},{version,strlen(version)}}};
     reply(context,101,h,2,(SproutBytes){NULL,0});return 0;
   }
+  if(!strncmp(p,"/cl-stream?",11)){
+    static uint32_t next_stream=1;
+    uint32_t sid=next_stream++;
+    unsigned long long cl=0,send_len=0;
+    const char* q=p+11;
+    while(*q){
+      if(!strncmp(q,"cl=",3))cl=strtoull(q+3,NULL,10);
+      else if(!strncmp(q,"send=",5))send_len=strtoull(q+5,NULL,10);
+      q+=strcspn(q,"&");if(*q=='&')q++;
+    }
+    char idbuf[16],clbuf[32];
+    snprintf(idbuf,sizeof(idbuf),"%u",sid);
+    snprintf(clbuf,sizeof(clbuf),"%llu",cl);
+    SproutHeader h[2]={{{"x-sb-stream",11},{idbuf,strlen(idbuf)}},{{"content-length",14},{clbuf,strlen(clbuf)}}};
+    if(send_len>0){
+      char* buf=(char*)malloc((size_t)send_len);
+      if(buf){memset(buf,'X',(size_t)send_len);host.stream_write(host.context,sid,(SproutBytes){buf,(size_t)send_len});free(buf);}
+    }
+    host.stream_end(host.context,sid);
+    reply(context,200,h,2,(SproutBytes){NULL,0});return 0;
+  }
   if(!strcmp(p,"/missing")){say(reply,context,404,"not found");return 0;}
   say(reply,context,200,version);return 0;
 }

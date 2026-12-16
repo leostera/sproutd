@@ -520,10 +520,78 @@ async function s11() {
   }
 }
 
+// S12. Declared Content-Length response streams:
+//  (a) Content-Length: 0 on a streamed response sends identity framing with 0 bytes (not chunked).
+//  (b) A slow-reading declared Content-Length stream stays registered while req->unsent drains after
+//      the worker's end frame, so SIGTERM graceful drain waits instead of exiting early and truncating.
+async function s12() {
+  const sub = join(scratch, "s12-drain");
+  mkdirSync(sub, { recursive: true });
+  symlinkSync(fixture, join(sub, "module-a.so"));
+  writeFileSync(join(sub, "t.so"), "");
+  writeFileSync(join(sub, "sproutd.conf"), ["runtime .", "state apps", "port 0", "path-routing on", "admin admin.sock", "app t t.so", ""].join("\n"));
+  const proc = Bun.spawn([join(dir, "native-host"), "serve", join(sub, "sproutd.conf")], { cwd: sub, stdout: "pipe", stderr: "pipe" });
+  let exited = false;
+  let exitCode: number | null = null;
+  proc.exited.then((code) => { exited = true; exitCode = code; });
+  try {
+    const first = await proc.stdout.getReader().read();
+    const subPort = JSON.parse(new TextDecoder().decode(first.value).split("\n")[0]!).port as number;
+    // (a) Content-Length: 0 with extra bytes from the worker must stay Content-Length: 0 with 0 body bytes.
+    const zero = await new Promise<{ status: number; cl: string | undefined; te: string | undefined; len: number }>((resolve, reject) => {
+      const req = http.get({ host: "127.0.0.1", port: subPort, path: "/t/cl-stream?cl=0&send=15", agent: false }, (res) => {
+        let len = 0;
+        res.on("data", (d: Buffer) => { len += d.length; });
+        res.on("end", () => resolve({
+          status: res.statusCode ?? 0,
+          cl: res.headers["content-length"],
+          te: res.headers["transfer-encoding"],
+          len,
+        }));
+      });
+      req.on("error", reject);
+    });
+    check("S12 Content-Length: 0 stream keeps identity framing and drops extra bytes",
+      zero.status === 200 && zero.cl === "0" && !zero.te && zero.len === 0, JSON.stringify(zero));
+
+    // (b) Slow-reading 6 MiB declared Content-Length stream survives SIGTERM graceful drain without truncation.
+    const TOTAL = 6 * 1024 * 1024;
+    const sock = net.connect(subPort, "127.0.0.1", () => {
+      sock.write(`GET /t/cl-stream?cl=${TOTAL}&send=${TOTAL} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n`);
+    });
+    sock.pause();
+    await sleep(500);
+    proc.kill("SIGTERM");
+    await sleep(600);
+    check("S12 daemon stays alive draining slow declared-length stream after SIGTERM", !exited, `exited=${exited} code=${exitCode}`);
+    let got = 0;
+    let headerDone = false;
+    let head = "";
+    await new Promise<void>((resolve) => {
+      sock.on("data", (chunk: Buffer) => {
+        if (!headerDone) {
+          head += chunk.toString("latin1");
+          const idx = head.indexOf("\r\n\r\n");
+          if (idx >= 0) { headerDone = true; got += head.length - (idx + 4); }
+        } else { got += chunk.length; }
+      });
+      sock.on("end", resolve);
+      sock.on("close", resolve);
+      sock.on("error", resolve);
+      sock.resume();
+    });
+    check("S12 slow client receives full 6 MiB body without truncation", got === TOTAL, `got=${got} expected=${TOTAL}`);
+    const code = await Promise.race([proc.exited, sleep(5000).then(() => -1)]);
+    check("S12 daemon exits cleanly once declared-length stream finishes draining", code === 0, `code=${code}`);
+  } finally {
+    try { proc.kill("SIGKILL"); } catch {}
+  }
+}
+
 // ---------------------------------------------------------------- run
 const all: [string, () => Promise<void>][] = [
   ["s1", s1], ["s2a", s2a], ["s2b", s2b], ["s2c", s2c], ["s2d", s2d], ["s4", s4], ["s5", s5], ["s5o", s5o], ["s6", s6],
-  ["s8t", s8t], ["s8q", s8q], ["s8c", s8c], ["s8i", s8i], ["s8h", s8h], ["s9", s9], ["s10", s10], ["s10p", s10p], ["s11", s11],
+  ["s8t", s8t], ["s8q", s8q], ["s8c", s8c], ["s8i", s8i], ["s8h", s8h], ["s9", s9], ["s10", s10], ["s10p", s10p], ["s11", s11], ["s12", s12],
 ];
 try {
   const first = await Promise.race([
