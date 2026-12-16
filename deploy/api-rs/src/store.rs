@@ -190,9 +190,8 @@ impl Store {
         conn.execute_batch(SCHEMA)?;
         // A database made before `applied_record` existed: CREATE IF NOT EXISTS left its table alone.
         for col in ["applied_record", "applied_services"] {
-            let has: bool = conn
-                .query_row("SELECT COUNT(*) FROM pragma_table_info('records') WHERE name = ?1", [col], |r| r.get::<_, i64>(0))?
-                > 0;
+            let has: bool =
+                conn.query_row("SELECT COUNT(*) FROM pragma_table_info('records') WHERE name = ?1", [col], |r| r.get::<_, i64>(0))? > 0;
             if !has {
                 conn.execute_batch(&format!("ALTER TABLE records ADD COLUMN {col} TEXT"))?;
             }
